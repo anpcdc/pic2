@@ -1,7 +1,9 @@
-
+# Dataset files and generated data
 /data/
-*.tsv
-*.mat
-.ipynb_checkpoints/
+
+# Python
 __pycache__/
 .venv/
+
+# Jupyter
+.ipynb_checkpoints/
