@@ -1,71 +1,37 @@
+"""Hypertension labels for the Aurora-BP demographic baseline."""
+
 import pandas as pd
 
+LABEL_A_THRESHOLDS = {
+    "overall_sbp": 130,
+    "overall_dbp": 80,
+    "day_sbp": 135,
+    "day_dbp": 85,
+    "night_sbp": 120,
+    "night_dbp": 70,
+}
 
-def generate_hypertension_labels(
-    cohort,
-    min_night_readings=7,
-    min_day_readings=1,
-):
-    """
-    Generate three hypertension label configurations.
 
-    Label A:
-        ABPM-based:
-        24-hour mean >= 130/80 or
-        OR daytime mean >= 135/85 or
-        OR nighttime mean >= 120/70
+def generate_hypertension_labels(data):
+    """Generate the three agreed Aurora-BP hypertension labels."""
 
-    Label B:
-        norm       -> 0
-        unmanaged  -> 1
-        managed    -> 1
+    result = data.copy()
 
-    Label C:
-        norm       -> 0
-        unmanaged  -> 1
-        managed    -> 2
+    # --------------------------------------------------
+    # Label A — ABPM (measured ambulatory BP)
+    # --------------------------------------------------
 
-    For Label A:
-        A positive result can be assigned if any available period
-        crosses its threshold.
+    high_overall = (result["mean_sbp_all"] >= 130) | (result["mean_dbp_all"] >= 80)
 
-        A negative result requires all three period means to be
-        available, with at least min_night_readings nighttime
-        and min_day_readings daytime readings.
-    """
+    high_day = (result["mean_sbp_day"] >= 135) | (result["mean_dbp_day"] >= 85)
 
-    data = cohort.copy()
+    high_night = (result["mean_sbp_night"] >= 120) | (result["mean_dbp_night"] >= 70)
 
-    required_columns = [
-        "mean_sbp_24h",
-        "mean_dbp_24h",
-        "mean_sbp_day",
-        "mean_dbp_day",
-        "mean_sbp_night",
-        "mean_dbp_night",
-        "n_day_readings",
-        "n_night_readings",
-        "self_report_htn",
-    ]
-
-    missing = [col for col in required_columns if col not in data.columns]
-
-    if missing:
-        raise ValueError(f"Missing columns for label generation: {missing}")
-
-    # Check each ABPM threshold.
-    high_24h = (data["mean_sbp_24h"] >= 130) | (data["mean_dbp_24h"] >= 80)
-
-    high_day = (data["mean_sbp_day"] >= 135) | (data["mean_dbp_day"] >= 85)
-
-    high_night = (data["mean_sbp_night"] >= 120) | (data["mean_dbp_night"] >= 70)
-
-    # Check whether all three periods have sufficient data.
-    complete_abpm = (
-        data[
+    means_available = (
+        result[
             [
-                "mean_sbp_24h",
-                "mean_dbp_24h",
+                "mean_sbp_all",
+                "mean_dbp_all",
                 "mean_sbp_day",
                 "mean_dbp_day",
                 "mean_sbp_night",
@@ -74,44 +40,49 @@ def generate_hypertension_labels(
         ]
         .notna()
         .all(axis=1)
-        & (data["n_day_readings"] >= min_day_readings)
-        & (data["n_night_readings"] >= min_night_readings)
     )
 
-    # If any available period crosses its threshold, classify as positive.
-    any_high = (
-        high_24h.fillna(False) | high_day.fillna(False) | high_night.fillna(False)
-    )
-
-    data["label_A"] = pd.Series(
+    result["label_A"] = pd.Series(
         pd.NA,
-        index=data.index,
+        index=result.index,
         dtype="Int64",
     )
 
-    data.loc[any_high, "label_A"] = 1
+    result.loc[means_available, "label_A"] = (
+        (high_overall | high_day | high_night).loc[means_available].astype(int)
+    )
 
-    # Only assign a negative label if all periods are adequately represented.
-    data.loc[
-        complete_abpm & ~any_high,
-        "label_A",
-    ] = 0
+    # --------------------------------------------------
+    # Label B — History (high_blood_pressure)
+    # --------------------------------------------------
 
-    # Labels based on self-reported hypertension status.
-    label_B_mapping = {
-        "norm": 0,
-        "managed": 1,
-        "unmanaged": 1,
+    history = result["high_blood_pressure"].astype("string").str.strip().str.lower()
+
+    history_mapping = {
+        "true": 1,
+        "1": 1,
+        "yes": 1,
+        "y": 1,
+        "false": 0,
+        "0": 0,
+        "no": 0,
+        "n": 0,
     }
 
-    label_C_mapping = {
+    result["label_B"] = history.map(history_mapping).astype("Int64")
+
+    # --------------------------------------------------
+    # Label C — Self-reported hypertension status
+    # --------------------------------------------------
+
+    status = result["self_report_htn"].astype("string").str.strip().str.lower()
+
+    status_mapping = {
         "norm": 0,
         "unmanaged": 1,
         "managed": 2,
     }
 
-    data["label_B"] = data["self_report_htn"].map(label_B_mapping).astype("Int64")
+    result["label_C"] = status.map(status_mapping).astype("Int64")
 
-    data["label_C"] = data["self_report_htn"].map(label_C_mapping).astype("Int64")
-
-    return data
+    return result
