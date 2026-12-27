@@ -49,7 +49,7 @@ MIN_NIGHT_READINGS = 4
 RANDOM_STATE = 42
 
 # pid is retained only as an identifier, not as a model predictor.
-# Gender is encoded in cohort.py as True = M and False = F.
+# Gender is saved as 1 = M and 0 = F.
 FINAL_COLUMNS = [
     "pid",
     "age",
@@ -223,53 +223,13 @@ def main():
     # Final split tables
     # --------------------------------------------------
 
+    # Encode gender as 1 = M, 0 = F before saving.
     gender = cohort_with_splits["gender"].astype("string").str.strip().str.upper()
+    cohort_with_splits["gender"] = gender.map({"M": 1, "F": 0}).astype("Int64")
 
-    cohort_with_splits["gender"] = gender.map({"M": True, "F": False}).astype("boolean")
-
-    for split_name, output_name in [
-        ("train", "train.csv"),
-        ("val", "val.csv"),
-        ("test", "test.csv"),
-    ]:
-        split_table = cohort_with_splits.loc[
-            cohort_with_splits["split"] == split_name,
-            FINAL_COLUMNS,
-        ].copy()
-
-        split_table = split_table.sort_values("pid").reset_index(drop=True)
-
-        split_table.to_csv(
-            PROCESSED_DIR / output_name,
-            index=False,
-        )
-
-        print(f"Saved {output_name}: " f"{len(split_table):,} participants")
-
-    # Save the ABPM statistics for auditing.
-    abpm_statistics.to_csv(
-        PROCESSED_DIR / "abpm_statistics.csv",
-        index=False,
-    )
-
-    print("\nPipeline completed successfully.")
-    print(
-        f"Participants assigned: "
-        f"{len(participant_splits):,} / "
-        f"{len(labeled_cohort):,}"
-    )
-
-    if set(participant_splits["pid"]) != set(labeled_cohort["pid"]):
-        raise AssertionError("Some Label A-eligible participants were not assigned.")
-
-    cohort_with_splits = labeled_cohort.merge(
-        participant_splits,
-        on="pid",
-        how="left",
-        validate="one_to_one",
-    )
-    if cohort_with_splits["split"].isna().any():
-        raise AssertionError("At least one eligible participant has no split.")
+    missing_gender = cohort_with_splits["gender"].isna().sum()
+    if missing_gender:
+        print(f"Warning: {missing_gender} participants have no usable gender value.")
 
     missing_final_columns = [
         column for column in FINAL_COLUMNS if column not in cohort_with_splits.columns
@@ -281,24 +241,16 @@ def main():
         )
 
     PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
-    for split_name, output_name in [
-        ("train", "train.csv"),
-        ("val", "val.csv"),
-        ("test", "test.csv"),
-    ]:
+    for split_name in ("train", "val", "test"):
         split_table = cohort_with_splits.loc[
             cohort_with_splits["split"].eq(split_name), FINAL_COLUMNS
-        ].copy()
+        ]
         split_table = split_table.sort_values("pid").reset_index(drop=True)
-        split_table.to_csv(PROCESSED_DIR / output_name, index=False)
-        print(f"Saved {output_name}: {len(split_table):,} participants")
+        split_table.to_csv(PROCESSED_DIR / f"{split_name}.csv", index=False)
+        print(f"Saved {split_name}.csv: {len(split_table):,} participants")
 
-    # One participant-level ABPM audit table; no separate eligible-cohort or
-    # ambulatory-measurement CSVs are generated.
-    abpm_statistics.to_csv(
-        PROCESSED_DIR / "abpm_statistics.csv",
-        index=False,
-    )
+    # Participant-level ABPM table, kept for auditing.
+    abpm_statistics.to_csv(PROCESSED_DIR / "abpm_statistics.csv", index=False)
 
     print("\nLabel distributions in the split cohort:")
     for label in ("label_A", "label_B", "label_C"):
