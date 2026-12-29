@@ -56,17 +56,12 @@ def generate_hypertension_labels(data):
     # Label B — History (high_blood_pressure)
     # --------------------------------------------------
 
-    history = result["high_blood_pressure"].astype("string").str.strip().str.lower()
+    history = result["self_report_htn"].astype("string").str.strip().str.lower()
 
     history_mapping = {
-        "true": 1,
-        "1": 1,
-        "yes": 1,
-        "y": 1,
-        "false": 0,
-        "0": 0,
-        "no": 0,
-        "n": 0,
+        "norm": 0,
+        "unmanaged": 1,
+        "managed": 1,
     }
 
     result["label_B"] = history.map(history_mapping).astype("Int64")

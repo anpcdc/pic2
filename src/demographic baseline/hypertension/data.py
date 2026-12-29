@@ -64,9 +64,16 @@ def load_data(data_dir: str | Path) -> dict[str, pd.DataFrame]:
             df[column] = pd.to_numeric(df[column], errors="raise")
 
         # Labels A and B should be available for every participant.
-        for column in ["label_A", "label_B"]:
-            if df[column].isna().any():
-                raise ValueError(f"{split}.csv contains missing values in {column}.")
+        # Label A must have no missing values.
+        if df["label_A"].isna().any():
+            raise ValueError(f"{split}.csv contains missing values in label_A.")
+
+        # Labels B and C can have missing values,
+        # since both are derived from self_report_htn.
+        if not df["label_B"].isna().equals(df["label_C"].isna()):
+            raise ValueError(
+                f"{split}.csv has inconsistent missing values between label_B and label_C."
+            )
 
         # Check that label values match the expected classes.
         allowed_values = {
@@ -101,20 +108,40 @@ def load_data(data_dir: str | Path) -> dict[str, pd.DataFrame]:
     return splits
 
 
-def prepare_data(splits):
+def prepare_data(splits, combine_train_val=False):
     """
     Prepare features and labels for all three classification tasks.
 
-    Numerical features are standardised using statistics learned
-    exclusively from the training set. Gender remains unchanged.
+    If combine_train_val is False:
+        - Keep train, validation and test separate.
+        - Fit preprocessing using training data only.
+
+    If combine_train_val is True:
+        - Combine training and validation data.
+        - Keep test data separate.
+        - Fit preprocessing using combined training and validation data.
+
+    Gender remains unchanged.
 
     Returns:
         prepared_data: Features and labels for each split and task.
         preprocessor: Fitted preprocessing transformer.
     """
 
-    # Extract demographic features from each split.
-    features = {name: df[FEATURE_COLUMNS].copy() for name, df in splits.items()}
+    # Determine which datasets to prepare.
+    if combine_train_val:
+        data = {
+            "train_val": pd.concat([splits["train"], splits["val"]], ignore_index=True),
+            "test": splits["test"].reset_index(drop=True),
+        }
+        fit_split = "train_val"
+
+    else:
+        data = {name: df.reset_index(drop=True) for name, df in splits.items()}
+        fit_split = "train"
+
+    # Extract demographic features.
+    features = {name: df[FEATURE_COLUMNS].copy() for name, df in data.items()}
 
     # Define preprocessing.
     preprocessor = ColumnTransformer(
@@ -126,17 +153,16 @@ def prepare_data(splits):
         ]
     )
 
-    # Fit the scaler using training data only.
-    X_scaled = {
-        "train": preprocessor.fit_transform(features["train"]),
-        "val": preprocessor.transform(features["val"]),
-        "test": preprocessor.transform(features["test"]),
-    }
+    # Fit preprocessing using the designated training dataset.
+    preprocessor.fit(features[fit_split])
+
+    # Transform all datasets using the fitted preprocessor.
+    X_scaled = {name: preprocessor.transform(X) for name, X in features.items()}
 
     # Prepare the three classification tasks.
     prepared_data = {}
 
-    for split_name, df in splits.items():
+    for split_name, df in data.items():
 
         prepared_data[split_name] = {}
 
