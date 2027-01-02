@@ -1,187 +1,93 @@
-"""Cohort construction and ABPM summaries for Aurora-BP."""
+"""Aurora-BP: estatísticas ambulatórias, elegibilidade e labels de hipertensão."""
 
 import pandas as pd
 
-REQUIRED_MEASUREMENT_COLUMNS = {"pid", "phase", "date_time", "sbp", "dbp"}
+# Regras de elegibilidade: alterar apenas aqui
+MIN_VALID_BP_FRACTION = 0.70
+MIN_DAY_READINGS = 8
+MIN_NIGHT_READINGS = 4
+DAY_START_HOUR, NIGHT_START_HOUR = 8, 20
+
+# Limiares (SBP, DBP) em mmHg para a label A
+LABEL_A_THRESHOLDS = {"all": (130, 80), "day": (135, 85), "night": (120, 70)}
+
+# As labels B e C vêm ambas de self_report_htn
+LABEL_B_MAP = {"norm": 0, "unmanaged": 1, "managed": 1}
+LABEL_C_MAP = {"norm": 0, "unmanaged": 1, "managed": 2}
 
 
-def prepare_ambulatory_measurements(measurements):
-    """Return the ambulatory oscillometric measurements with standardised fields.
-
-    A valid BP reading requires both SBP and DBP. Rows with missing timestamps
-    are retained for the BP-completeness denominator, but cannot contribute to
-    daytime or nighttime averages.
-    """
-    missing = REQUIRED_MEASUREMENT_COLUMNS.difference(measurements.columns)
-    if missing:
-        raise ValueError(
-            "The measurement table is missing required columns: "
-            + ", ".join(sorted(missing))
-        )
-
-    data = measurements.copy()
+def calculate_abpm_statistics(measurements):
+    """Devolve uma linha por participante a partir das medições ambulatórias."""
+    # Mantém apenas as medições ambulatórias
+    phase = measurements["phase"].str.strip().str.lower()
+    data = measurements[phase == "ambulatory"].copy()
     data["pid"] = data["pid"].astype("string").str.strip()
-    phase = data["phase"].astype("string").str.strip().str.lower()
-    data = data.loc[phase.eq("ambulatory")].copy()
-
-    data["date_time"] = pd.to_datetime(data["date_time"], errors="coerce")
-    data["sbp"] = pd.to_numeric(data["sbp"], errors="coerce")
-    data["dbp"] = pd.to_numeric(data["dbp"], errors="coerce")
+    # Medições falhadas ficam NaN; uma medição é válida se tiver SBP e DBP
+    data[["sbp", "dbp"]] = data[["sbp", "dbp"]].apply(pd.to_numeric, errors="coerce")
     data["valid_bp"] = data["sbp"].notna() & data["dbp"].notna()
 
-    return data
+    # Completude: o denominador são as linhas ambulatórias presentes no ficheiro
+    stats = data.groupby("pid").agg(
+        n_ambulatory_rows=("valid_bp", "size"), n_valid_bp=("valid_bp", "sum")
+    )
+    stats["valid_bp_fraction"] = stats["n_valid_bp"] / stats["n_ambulatory_rows"]
+
+    # Separa as medições válidas em dia (08:00-19:59) e noite pela hora
+    time = pd.to_datetime(data["date_time"], errors="coerce")
+    valid = data[data["valid_bp"] & time.notna()]
+    is_day = time[valid.index].dt.hour.between(DAY_START_HOUR, NIGHT_START_HOUR - 1)
+
+    # Média de SBP/DBP por participante: total, só dia e só noite
+    windows = {"all": valid, "day": valid[is_day], "night": valid[~is_day]}
+    for window, rows in windows.items():
+        grouped = rows.groupby("pid")
+        stats[f"mean_sbp_{window}"] = grouped["sbp"].mean()
+        stats[f"mean_dbp_{window}"] = grouped["dbp"].mean()
+        if window != "all":
+            stats[f"n_{window}_readings"] = grouped.size()
+
+    return stats.reset_index()
 
 
-def calculate_abpm_statistics(
-    ambulatory,
-    daytime_start="08:00",
-    nighttime_start="20:00",
-):
-    """Calculate BP statistics across the complete ambulatory recording."""
-
-    data = ambulatory.copy()
-
-    data["date_time"] = pd.to_datetime(data["date_time"], errors="coerce")
-
-    # A valid reading requires both SBP and DBP.
-    data["valid_bp"] = data["sbp"].notna() & data["dbp"].notna()
-
-    # Denominator includes ALL ambulatory measurement rows,
-    # including rows with missing BP values or timestamps.
-    row_stats = data.groupby("pid").agg(
-        n_ambulatory_rows=("pid", "size"),
-        n_valid_bp=("valid_bp", "sum"),
+def build_eligible_cohort(participants, abpm_statistics):
+    """Junta os participantes às estatísticas e aplica as regras de elegibilidade."""
+    participants = participants.copy()
+    participants["pid"] = participants["pid"].astype("string").str.strip()
+    # 'inner' mantém apenas quem tem dados ambulatórios
+    cohort = participants.merge(
+        abpm_statistics, on="pid", how="inner", validate="one_to_one"
     )
 
-    row_stats["valid_bp_fraction"] = (
-        row_stats["n_valid_bp"] / row_stats["n_ambulatory_rows"]
+    # Dois filtros: medições válidas suficientes no total, e de dia e de noite
+    complete = cohort["valid_bp_fraction"] >= MIN_VALID_BP_FRACTION
+    enough = (cohort["n_day_readings"] >= MIN_DAY_READINGS) & (
+        cohort["n_night_readings"] >= MIN_NIGHT_READINGS
     )
+    print(f"With ambulatory rows: {len(cohort)}")
+    print(f"Passing BP completeness: {complete.sum()}")
+    print(f"Also passing day/night minimum: {(complete & enough).sum()}")
 
-    # Valid readings with a usable timestamp contribute to BP means/counts.
-    valid = data.loc[data["valid_bp"] & data["date_time"].notna()].copy()
-
-    valid["clock_minutes"] = (
-        valid["date_time"].dt.hour * 60 + valid["date_time"].dt.minute
-    )
-
-    day_start = int(daytime_start[:2]) * 60 + int(daytime_start[3:])
-    night_start = int(nighttime_start[:2]) * 60 + int(nighttime_start[3:])
-
-    if day_start < night_start:
-        is_day = (valid["clock_minutes"] >= day_start) & (
-            valid["clock_minutes"] < night_start
-        )
-    else:
-        is_day = (valid["clock_minutes"] >= day_start) | (
-            valid["clock_minutes"] < night_start
-        )
-
-    day = valid.loc[is_day]
-    night = valid.loc[~is_day]
-
-    # Overall averages: all valid measurements, without a 24-hour cutoff.
-    overall_stats = valid.groupby("pid").agg(
-        mean_sbp_all=("sbp", "mean"),
-        mean_dbp_all=("dbp", "mean"),
-    )
-
-    day_stats = day.groupby("pid").agg(
-        n_day_readings=("sbp", "size"),
-        mean_sbp_day=("sbp", "mean"),
-        mean_dbp_day=("dbp", "mean"),
-    )
-
-    night_stats = night.groupby("pid").agg(
-        n_night_readings=("sbp", "size"),
-        mean_sbp_night=("sbp", "mean"),
-        mean_dbp_night=("dbp", "mean"),
-    )
-
-    statistics = pd.concat(
-        [
-            row_stats,
-            overall_stats,
-            day_stats,
-            night_stats,
-        ],
-        axis=1,
-    ).reset_index()
-
-    return statistics
+    cohort = cohort[complete & enough].reset_index(drop=True)
+    gender = cohort["gender"].astype("string").str.strip().str.upper()
+    cohort["gender"] = gender.map({"M": 1, "F": 0}).astype("Int64")
+    return cohort
 
 
-def build_eligible_cohort(
-    participants,
-    abpm_statistics,
-    min_valid_fraction=0.70,
-    require_demographics=False,
-):
-    """Join participant data to ABPM statistics and apply BP completeness.
+def generate_hypertension_labels(cohort):
+    """Acrescenta label_A (BP ambulatória), label_B e label_C (autorreporte)."""
+    cohort = cohort.copy()
+    high = pd.Series(False, index=cohort.index)
 
-    The day/night reading requirements are applied when Label A is generated,
-    so they can be reported separately from the 70% BP-completeness criterion.
-    """
-    if "pid" not in participants.columns or "pid" not in abpm_statistics.columns:
-        raise ValueError("Both input tables must contain a 'pid' column.")
+    # A label A é positiva se QUALQUER das seis médias atingir o limiar
+    for window, (sbp_limit, dbp_limit) in LABEL_A_THRESHOLDS.items():
+        sbp, dbp = cohort[f"mean_sbp_{window}"], cohort[f"mean_dbp_{window}"]
+        if sbp.isna().any() or dbp.isna().any():
+            raise ValueError(f"Missing {window} BP mean in the eligible cohort.")
+        high |= (sbp >= sbp_limit) | (dbp >= dbp_limit)
 
-    participant_data = participants.copy()
-    statistics = abpm_statistics.copy()
-    participant_data["pid"] = participant_data["pid"].astype("string").str.strip()
-    statistics["pid"] = statistics["pid"].astype("string").str.strip()
-
-    if participant_data["pid"].duplicated().any():
-        raise ValueError("participants.tsv contains duplicate participant IDs.")
-    if statistics["pid"].duplicated().any():
-        raise ValueError("ABPM statistics contain duplicate participant IDs.")
-
-    cohort = participant_data.merge(
-        statistics,
-        on="pid",
-        how="inner",
-        validate="one_to_one",
-    )
-
-    if "valid_bp_fraction" not in cohort.columns:
-        if not {"n_valid_bp", "n_ambulatory_rows"}.issubset(cohort.columns):
-            raise ValueError(
-                "ABPM statistics must contain valid_bp_fraction or both "
-                "n_valid_bp and n_ambulatory_rows."
-            )
-        cohort["valid_bp_fraction"] = cohort["n_valid_bp"] / cohort["n_ambulatory_rows"]
-
-    cohort["valid_bp"] = (
-        pd.to_numeric(cohort["valid_bp_fraction"], errors="coerce")
-        >= min_valid_fraction
-    ).fillna(False)
-    cohort = cohort.loc[cohort["valid_bp"]].copy()
-
-    for column in ("age", "height", "weight"):
-        if column in cohort.columns:
-            cohort[column] = pd.to_numeric(cohort[column], errors="coerce")
-
-    if "gender" in cohort.columns:
-        gender = cohort["gender"].astype("string").str.strip().str.upper()
-        cohort["gender"] = gender.map({"M": True, "F": False}).astype("boolean")
-
-    if require_demographics:
-        demographic_columns = [
-            column
-            for column in ("age", "gender", "height", "weight")
-            if column in cohort.columns
-        ]
-        cohort = cohort.dropna(subset=demographic_columns)
-
-    return cohort.reset_index(drop=True)
-
-
-def _clock_minutes(value):
-    """Convert an HH:MM string to minutes after midnight."""
-    try:
-        hour, minute = (int(part) for part in value.split(":"))
-    except (AttributeError, TypeError, ValueError) as exc:
-        raise ValueError(f"Invalid clock time {value!r}; expected HH:MM.") from exc
-
-    if not (0 <= hour <= 23 and 0 <= minute <= 59):
-        raise ValueError(f"Invalid clock time {value!r}; expected HH:MM.")
-
-    return hour * 60 + minute
+    cohort["label_A"] = high.astype("Int64")
+    # Labels B (duas classes) e C (três classes) a partir do autorreporte
+    status = cohort["self_report_htn"].astype("string").str.strip().str.lower()
+    cohort["label_B"] = status.map(LABEL_B_MAP).astype("Int64")
+    cohort["label_C"] = status.map(LABEL_C_MAP).astype("Int64")
+    return cohort

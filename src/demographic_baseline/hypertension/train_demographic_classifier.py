@@ -1,260 +1,112 @@
+"""Baseline demográfico: sweep de hiperparâmetros (treino+validação) e métricas no teste."""
+
+import sys
 from pathlib import Path
-from demographic_baseline import DemographicBaseline
-from data import load_data, prepare_data
-from sklearn.metrics import (
-    accuracy_score,
-    balanced_accuracy_score,
-    confusion_matrix,
-    classification_report,
-)
-from sklearn.dummy import DummyClassifier
+
 import pandas as pd
+from sklearn.dummy import DummyClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import confusion_matrix
+from sklearn.model_selection import GridSearchCV, RepeatedStratifiedKFold
 
-# Data directory
-data_dir = Path(__file__).resolve().parents[3] / "data" / "processed" / "aurora-bp"
+# Permite correr este ficheiro com o botão Run do VS Code
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-results_dir = (
-    Path(__file__).resolve().parents[3]
-    / "results"
-    / "demographic_baseline"
-    / "hypertension"
-)
+from src.datasets.evaluation import evaluate, evaluate_by_group
 
-# Load data
-splits = load_data(data_dir)
+from src.demographic_baseline.hypertension.data import FEATURES, LABELS, load_data
+from src.demographic_baseline.hypertension.demographic_baseline import make_model
 
-models = {}
-validation_predictions = {}
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
+DATA_DIR = PROJECT_ROOT / "data" / "processed" / "aurora-bp"
+RESULTS_DIR = PROJECT_ROOT / "results" / "demographic_baseline" / "hypertension"
 
-# Prepare and normalise data
-prepared_data, preprocessor = prepare_data(splits)
-
-for label in prepared_data["train"]:
-
-    X_train, y_train = prepared_data["train"][label]
-    X_val, y_val = prepared_data["val"][label]
-    X_test, y_test = prepared_data["test"][label]
-
-    # Initialise the model
-    model = DemographicBaseline()
-
-    # Train the model
-    model.fit(X_train, y_train)
-
-    # Predict validation labels
-    y_val_pred = model.predict(X_val)
-
-    # Store the trained model and predictions
-    models[label] = model
-    validation_predictions[label] = y_val_pred
-
-    # Evaluate validation predictions
-    accuracy = accuracy_score(y_val, y_val_pred)
-    balanced_accuracy = balanced_accuracy_score(y_val, y_val_pred)
-
-    print(f"Validation results for {label}:")
-    print(f"Accuracy: {accuracy:.4f}")
-    print(f"Balanced Accuracy: {balanced_accuracy:.4f}")
-
-    # Majority-class baseline
-    dummy = DummyClassifier(strategy="most_frequent")
-    dummy.fit(X_train, y_train)
-
-    y_dummy_pred = dummy.predict(X_val)
-
-    print("\nMajority-class baseline:")
-    print(f"Accuracy: {accuracy_score(y_val, y_dummy_pred):.4f}")
-    print(f"Balanced accuracy: " f"{balanced_accuracy_score(y_val, y_dummy_pred):.4f}")
-
-CLASS_NAMES = {
-    "label_A": ["No ABPM hypertension", "ABPM hypertension"],
-    "label_B": ["No self-reported hypertension", "Self-reported hypertension"],
-    "label_C": ["Normal/unknown", "Unmanaged", "Managed"],
+# alpha é a força da regularização (1 / C)
+GRID = {
+    "model__alpha": [0.01, 0.1, 1, 10, 100, 1000, 10000],
+    "model__class_weight": [None, "balanced"],
 }
+# Códigos de label_C e nomes dos grupos nos resultados
+GROUPS = {0: "norm", 1: "unmanaged", 2: "managed"}
+# Configuração final: alpha = 1 em todas as labels; pesos balanceados só na label C
+FINAL_ALPHA = 1
+FINAL_CLASS_WEIGHT = {"label_A": None, "label_B": None, "label_C": "balanced"}
 
-for label, model in models.items():
 
-    X_val, y_val = prepared_data["val"][label]
+def run_sweep(X, y):
+    """Testa cada configuração com 5 folds estratificados, repetidos 20 vezes."""
+    # "cv" é o nome do parâmetro do scikit-learn e não pode ser mudado
+    sweep = GridSearchCV(
+        make_model(),
+        GRID,
+        cv=RepeatedStratifiedKFold(n_splits=5, n_repeats=20, random_state=42),
+        scoring=["f1_macro", "balanced_accuracy"],
+        refit=False,  # o sweep só compara; o modelo final é treinado à parte
+    )
+    return sweep.fit(X, y)
 
-    y_pred = model.predict(X_val)
 
-    print(f"\n{'=' * 50}")
-    print(f"Results for {label}")
-    print(f"{'=' * 50}")
+def main():
+    train_val, test = load_data(DATA_DIR)
+    metrics, sweep_tables = [], []
 
-    print("\nConfusion matrix:")
-    print(confusion_matrix(y_val, y_pred))
+    # Tudo o que está no ciclo corre uma vez para as labels A, B e C
+    for label in LABELS:
+        # Ignora os participantes sem esta label
+        fit = train_val.dropna(subset=[label])
+        hold = test.dropna(subset=[label])
+        X_fit, y_fit = fit[FEATURES], fit[label].astype(int)
+        X_test, y_test = hold[FEATURES], hold[label].astype(int)
 
-    print("\nClassification report:")
-    print(
-        classification_report(
-            y_val, y_pred, target_names=CLASS_NAMES[label], zero_division=0
+        # O sweep usa apenas treino+validação, nunca o teste
+        sweep = run_sweep(X_fit, y_fit)
+        # "cv_results_" é o nome que o scikit-learn dá à tabela de resultados
+        table = pd.DataFrame(sweep.cv_results_)[
+            [
+                "param_model__alpha",
+                "param_model__class_weight",
+                "mean_test_f1_macro",
+                "std_test_f1_macro",
+                "mean_test_balanced_accuracy",
+                "std_test_balanced_accuracy",
+            ]
+        ]
+        # Marca a linha correspondente à configuração usada no modelo final
+        weight = FINAL_CLASS_WEIGHT[label]
+        is_final = [
+            p["model__alpha"] == FINAL_ALPHA and p["model__class_weight"] == weight
+            for p in sweep.cv_results_["params"]
+        ]
+        sweep_tables.append(table.assign(label=label, final=is_final))
+
+        # final = modelo a reportar; dummy = prevê sempre a classe maioritária
+        logistic = LogisticRegression(
+            alpha=FINAL_ALPHA, class_weight=weight, max_iter=1000
         )
-    )
+        models = {
+            "logistic_final": make_model(logistic).fit(X_fit, y_fit),
+            "dummy": make_model(DummyClassifier(strategy="most_frequent")).fit(
+                X_fit, y_fit
+            ),
+        }
+
+        for name, model in models.items():
+            # Classe prevista e probabilidades no conjunto de teste
+            y_pred, y_prob = model.predict(X_test), model.predict_proba(X_test)
+            print(f"\n{label} | {name}\n{confusion_matrix(y_test, y_pred)}")
+
+            metrics += evaluate(name, label, y_test, y_pred, y_prob)
+            # Resultados por grupo só em A e B (em C cada grupo já é uma classe)
+            if label != "label_C":
+                metrics += evaluate_by_group(
+                    name, label, y_test, y_pred, y_prob, hold["label_C"], GROUPS
+                )
+
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(metrics).to_csv(RESULTS_DIR / "test_metrics.csv", index=False)
+    pd.concat(sweep_tables).to_csv(RESULTS_DIR / "sweep_results.csv", index=False)
+    print(f"\nSaved to {RESULTS_DIR}")
 
 
-################### TEST
-
-# Prepare data by combining training and validation sets.
-final_data, final_preprocessor = prepare_data(splits, combine_train_val=True)
-
-final_models = {}
-test_predictions = {}
-test_results = []
-dummy_test_results = []
-
-for label in final_data["train_val"]:
-
-    X_train_val, y_train_val = final_data["train_val"][label]
-    X_test, y_test = final_data["test"][label]
-
-    # Initialise the model
-    model = DemographicBaseline()
-
-    # Train using training + validation data
-    model.fit(X_train_val, y_train_val)
-
-    # Predict test labels
-    y_test_pred = model.predict(X_test)
-
-    # Store trained model and predictions
-    final_models[label] = model
-    test_predictions[label] = y_test_pred
-
-    # Evaluate test predictions
-    accuracy = accuracy_score(y_test, y_test_pred)
-    balanced_accuracy = balanced_accuracy_score(y_test, y_test_pred)
-
-    # Define class labels
-    class_labels = list(range(len(CLASS_NAMES[label])))
-
-    # Confusion matrix
-    cm = confusion_matrix(y_test, y_test_pred, labels=class_labels)
-
-    # Classification report
-    report = classification_report(
-        y_test,
-        y_test_pred,
-        labels=class_labels,
-        target_names=CLASS_NAMES[label],
-        output_dict=True,
-        zero_division=0,
-    )
-
-    print(f"\n{'=' * 50}")
-    print(f"Test results for {label}")
-    print(f"{'=' * 50}")
-
-    print(f"Accuracy: {accuracy:.4f}")
-    print(f"Balanced Accuracy: {balanced_accuracy:.4f}")
-
-    print("\nConfusion matrix:")
-    print(cm)
-
-    print("\nClassification report:")
-    print(
-        classification_report(
-            y_test,
-            y_test_pred,
-            labels=class_labels,
-            target_names=CLASS_NAMES[label],
-            zero_division=0,
-        )
-    )
-
-    # Store overall metrics
-    result = {
-        "model": "LogisticRegression",
-        "label": label,
-        "n_test": len(y_test),
-        "accuracy": accuracy,
-        "balanced_accuracy": balanced_accuracy,
-        "macro_precision": report["macro avg"]["precision"],
-        "macro_recall": report["macro avg"]["recall"],
-        "macro_f1": report["macro avg"]["f1-score"],
-        "weighted_precision": report["weighted avg"]["precision"],
-        "weighted_recall": report["weighted avg"]["recall"],
-        "weighted_f1": report["weighted avg"]["f1-score"],
-    }
-
-    # Store per-class metrics
-    for i, class_name in enumerate(CLASS_NAMES[label]):
-
-        result[f"class_{i}_name"] = class_name
-        result[f"class_{i}_precision"] = report[class_name]["precision"]
-        result[f"class_{i}_recall"] = report[class_name]["recall"]
-        result[f"class_{i}_f1"] = report[class_name]["f1-score"]
-        result[f"class_{i}_support"] = report[class_name]["support"]
-
-    # Store confusion matrix values
-    for i in range(cm.shape[0]):
-        for j in range(cm.shape[1]):
-            result[f"cm_{i}_{j}"] = cm[i, j]
-
-    test_results.append(result)
-    # -------------------------------------------------------------
-    # DummyClassifier
-    # -------------------------------------------------------------
-
-    dummy = DummyClassifier(strategy="most_frequent")
-    dummy.fit(X_train_val, y_train_val)
-
-    y_dummy_pred = dummy.predict(X_test)
-
-    dummy_accuracy = accuracy_score(y_test, y_dummy_pred)
-    dummy_balanced_accuracy = balanced_accuracy_score(y_test, y_dummy_pred)
-
-    dummy_cm = confusion_matrix(y_test, y_dummy_pred, labels=class_labels)
-
-    dummy_report = classification_report(
-        y_test,
-        y_dummy_pred,
-        labels=class_labels,
-        target_names=CLASS_NAMES[label],
-        output_dict=True,
-        zero_division=0,
-    )
-
-    print("\nMajority-class baseline:")
-    print(f"Accuracy: {dummy_accuracy:.4f}")
-    print(f"Balanced Accuracy: {dummy_balanced_accuracy:.4f}")
-    print("\nConfusion matrix:")
-    print(dummy_cm)
-
-    # Store DummyClassifier results
-    dummy_result = {
-        "model": "DummyClassifier",
-        "label": label,
-        "n_test": len(y_test),
-        "accuracy": dummy_accuracy,
-        "balanced_accuracy": dummy_balanced_accuracy,
-        "macro_precision": dummy_report["macro avg"]["precision"],
-        "macro_recall": dummy_report["macro avg"]["recall"],
-        "macro_f1": dummy_report["macro avg"]["f1-score"],
-        "weighted_precision": dummy_report["weighted avg"]["precision"],
-        "weighted_recall": dummy_report["weighted avg"]["recall"],
-        "weighted_f1": dummy_report["weighted avg"]["f1-score"],
-    }
-
-    for i, class_name in enumerate(CLASS_NAMES[label]):
-        dummy_result[f"class_{i}_name"] = class_name
-        dummy_result[f"class_{i}_precision"] = dummy_report[class_name]["precision"]
-        dummy_result[f"class_{i}_recall"] = dummy_report[class_name]["recall"]
-        dummy_result[f"class_{i}_f1"] = dummy_report[class_name]["f1-score"]
-        dummy_result[f"class_{i}_support"] = dummy_report[class_name]["support"]
-
-    for i in range(dummy_cm.shape[0]):
-        for j in range(dummy_cm.shape[1]):
-            dummy_result[f"cm_{i}_{j}"] = dummy_cm[i, j]
-
-    test_results.append(dummy_result)
-
-
-# Save test results to CSV
-results_dir.mkdir(parents=True, exist_ok=True)
-
-results_path = results_dir / "test_results.csv"
-
-pd.DataFrame(test_results).to_csv(results_path, index=False)
-
-print(f"\nTest results saved to: {results_path}")
+if __name__ == "__main__":
+    main()

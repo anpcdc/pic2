@@ -1,3 +1,0 @@
-experiment,n_test,n_true_hypertensive,n_predicted_hypertensive,n_predicted_norm,recognition_rate,mean_probability_hypertension
-Without managed participants,22,22,1,21,0.045454545454545456,0.27338401971072374
-Including managed participants,22,22,12,10,0.5454545454545454,0.4870346008271414
